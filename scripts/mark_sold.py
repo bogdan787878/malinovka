@@ -171,6 +171,50 @@ def unpaint(rgb, polys, target, donors):
     return out
 
 
+def is_winter(rgb):
+    """зимняя карта: травы на картинке почти нет"""
+    return grass_like(rgb).mean() < 0.02
+
+
+def paint_snow(rgb, polys, target):
+    """зимняя карта: свободный (белый) участок -> красный. Цвет и фактура берутся от уже красных участков,
+    тёмный номер становится белым; дорога и забор (темнее снега) не закрашиваются."""
+    lum = rgb.mean(2)
+    # заливка строго по контуру (зимняя картинка выровнена по контурам SVG), с отступом 0.6 px, чтобы остались линии
+    ss = 4
+    big = np.zeros((rgb.shape[0] * ss, rgb.shape[1] * ss), np.uint8)
+    cv2.fillPoly(big, [np.round(polys[target] * ss).astype(np.int32)], 255)
+    big = cv2.erode(big, np.ones((5, 5), np.uint8))
+    cov = cv2.resize(big, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.
+
+    # номер участка: тёмные пиксели внутри контура с отступом от границ
+    inner = fill_mask(polys[target], rgb.shape, erode=9) > 0
+    dark = (inner & (lum < 165)).astype(np.uint8)
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    center = polys[target].mean(0)
+    glyphs = np.zeros_like(dark)
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if 7 <= h <= 18 and w <= 24 and area >= 15 and np.hypot(*(cent[i] - center)) < 30:
+            glyphs[lab == i] = 1
+    if not glyphs.any():
+        sys.exit('участок %s: не найден номер на картинке' % target)
+    around = cv2.dilate(glyphs, np.ones((5, 5), np.uint8))
+    clean = cv2.inpaint(np.clip(rgb, 0, 255).astype(np.uint8), around, 3, cv2.INPAINT_TELEA).astype(np.float32)
+    clum = clean.mean(2)
+    digits = (np.clip((clum - lum) / np.maximum(clum - 85., 1), 0, 1) * (around > 0))[..., None]
+
+    # красный: средний цвет чистых красных пикселей + фактура снега
+    red = RED_PIXEL(rgb) & (rgb[..., 2] < 70)
+    red = cv2.erode(red.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    mean_red = np.median(rgb[red], axis=0)
+    grain = (clum - cv2.GaussianBlur(clum, (0, 0), 6))[..., None]
+    fill = np.clip(mean_red + grain * np.array([0.35, 0.22, 0.12], np.float32), 0, 255)
+    painted = fill * (1 - digits) + 255. * digits
+    c = cov[..., None]
+    return rgb * (1 - c) + painted * c
+
+
 def set_plot(plot, status, name=None):
     text = open(PLOTS, encoding='utf-8').read()
     pat = re.compile(r"(\n\s*%s:\s*\{ name: ')([^']*)(',\s*status: ')([^']*)(' \})" % re.escape(plot))
@@ -206,6 +250,11 @@ def main():
     alpha = im[..., 3]
     todo = []
 
+    winter = is_winter(rgb)
+    if args.free and winter:
+        sys.exit('на зимней карте --free не поддерживается: верните участок из прежней версии картинки (git) '
+                 'или попросите новую у клиента')
+
     if args.free:
         out = rgb.copy()
         donors = [d for d in PREFERRED_DONORS if d in free_plots()] or sorted(free_plots() - set(args.plots))
@@ -232,6 +281,9 @@ def main():
             if RED_PIXEL(inside).mean() > 0.5:
                 print('участок %s уже красный в картинке, перекраска пропущена' % p)
                 continue
+            if winter:
+                todo.append(p)
+                continue
             region, inner = lot_region(rgb, m)
             # антиалиасинг края: размытая область, не шире контура участка (+1 px)
             soft = np.minimum(cv2.GaussianBlur(region, (0, 0), 0.7), soft_coverage(polys[p], rgb.shape))
@@ -239,7 +291,12 @@ def main():
             interior = np.maximum(interior, cv2.GaussianBlur(inner, (0, 0), 1.0))
             todo.append(p)
         if todo:
-            out = paint(rgb, cov, interior)
+            if winter:
+                out = rgb.copy()
+                for p in todo:
+                    out = paint_snow(out, polys, p)
+            else:
+                out = paint(rgb, cov, interior)
             res = np.dstack([np.clip(np.round(out), 0, 255).astype(np.uint8), alpha])
             Image.fromarray(res).save(PNG, optimize=True)
         for p in args.plots:
