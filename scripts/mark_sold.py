@@ -97,7 +97,7 @@ def paint(rgb, cov, interior):
 
 
 RED_LIKE = np.array([218., 69., 8.], np.float32)       # типичный цвет красной заливки
-PREFERRED_DONORS = ['21', '23', '24', '26', '27', '28', '30', '36', '39', '41', '42']
+PREFERRED_DONORS = ['15', '21', '23', '24', '25', '26', '27', '28', '30', '36', '39', '41', '42']
 
 
 def free_plots():
@@ -141,6 +141,53 @@ def synth_grass(rgb, polys, target, donors):
     return np.clip(mean + acc / np.sqrt(np.maximum(wsum, 1e-3)), 0, 255)
 
 
+def synth_snow(rgb, polys, target, donors):
+    """снег для участка target: средний цвет и зерно из чистых пикселей свободных участков-доноров (как synth_grass)"""
+    h, w = rgb.shape[:2]
+    dm = np.zeros((h, w), np.uint8)
+    for n in donors:
+        dm |= (fill_mask(polys[n], rgb.shape, erode=4) > 0).astype(np.uint8)
+    lum = rgb.mean(2)
+    clean = cv2.erode(((lum > 185) & (rgb[..., 2] > rgb[..., 0]) & (dm > 0)).astype(np.uint8), np.ones((5, 5), np.uint8))
+    if clean.sum() < 2000:
+        sys.exit('мало чистого снега у свободных участков для синтеза')
+    mean = rgb[clean > 0].mean(0)
+
+    def lowpass(a, m, sig):
+        mm = m.astype(np.float32)
+        return cv2.GaussianBlur(a * mm[..., None], (0, 0), sig) / np.maximum(cv2.GaussianBlur(mm, (0, 0), sig)[..., None], 1e-3)
+
+    hp = rgb - lowpass(rgb, clean, 3.0)
+    p = 20
+    cand = np.argwhere(cv2.erode(clean, np.ones((p, p), np.uint8), anchor=(0, 0)) > 0)
+    win = np.outer(np.hanning(p + 2)[1:-1], np.hanning(p + 2)[1:-1]).astype(np.float32)[..., None]
+    rng = np.random.default_rng(int(target))
+    acc = np.zeros((h, w, 3), np.float32)
+    wsum = np.zeros((h, w, 1), np.float32)
+    ys, xs = np.where(fill_mask(polys[target], rgb.shape) > 0)
+    for y in range(ys.min() - p - 6, ys.max() + p + 6, p // 2):
+        for x in range(xs.min() - p - 6, xs.max() + p + 6, p // 2):
+            cy, cx = cand[rng.integers(len(cand))]
+            y0, x0, y1, x1 = max(y, 0), max(x, 0), min(y + p, h), min(x + p, w)
+            if y1 <= y0 or x1 <= x0:
+                continue
+            oy, ox = y0 - y, x0 - x
+            acc[y0:y1, x0:x1] += (hp[cy:cy + p, cx:cx + p] * win)[oy:oy + y1 - y0, ox:ox + x1 - x0]
+            wsum[y0:y1, x0:x1] += (win ** 2)[oy:oy + y1 - y0, ox:ox + x1 - x0]
+    return np.clip(mean + acc / np.sqrt(np.maximum(wsum, 1e-3)), 0, 255)
+
+
+def digit_color(rgb, polys, donors):
+    """цвет тёмных номеров у свободных участков зимней карты"""
+    lum = rgb.mean(2)
+    pts = []
+    for n in donors:
+        m = fill_mask(polys[n], rgb.shape, erode=6) > 0
+        pts.append(rgb[m & (lum < 105)])
+    pts = np.concatenate(pts)
+    return pts.mean(0) if len(pts) > 30 else np.array([85., 85., 90.])
+
+
 def unpaint(rgb, polys, target, donors):
     """красный участок -> трава. Возвращает новое изображение или None, если участок не красный"""
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
@@ -153,21 +200,38 @@ def unpaint(rgb, polys, target, donors):
     cnt = np.bincount(lab[inside & red], minlength=n)
     cnt[0] = 0
     comp = lab == int(cnt.argmax())               # красная область именно этого участка (серые линии её ограничивают)
+    # на зимней карте красные соседи сливаются в одну область (линии между ними бледные) — держимся контура участка
+    comp &= cv2.dilate(m_t.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if is_winter(rgb):
+        # бледная линия границы с красным соседом не попадает в «красное» -> рваный край: добираем мягким порогом
+        # внутри контура и сглаживаем
+        holes0 = ndi.binary_fill_holes(comp) & ~comp          # номер участка (белый) — должен остаться «дырой»
+        loose = ((r - g) > 55) & (b < 150) & (cv2.erode(m_t.astype(np.uint8), np.ones((2, 2), np.uint8)) > 0)
+        comp = comp | loose
+        comp = cv2.morphologyEx(cv2.morphologyEx(comp.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)),
+                                cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+        comp &= ~holes0
     full = ndi.binary_fill_holes(comp)            # + цифры и их антиалиасинг
     holes = full & ~comp
     others = red & ~comp
     d_c = cv2.distanceTransform((~full).astype(np.uint8), cv2.DIST_L2, 3)
     d_o = cv2.distanceTransform((~others).astype(np.uint8), cv2.DIST_L2, 3)
     fringe = (~full) & (d_c <= 2.5) & (d_c < d_o)  # антиалиасная кайма красного
-    grass = synth_grass(rgb, polys, target, donors)
+    winter = is_winter(rgb)
+    grass = synth_snow(rgb, polys, target, donors) if winter else synth_grass(rgb, polys, target, donors)
     out = rgb.copy()
     out[comp] = grass[comp]
     white = np.clip((b - 25.) / 230., 0, 1)[..., None]
-    out[holes] = ((1 - white) * grass + white * 255.)[holes]
+    digit = digit_color(rgb, polys, donors) if winter else 255.   # зимой номер свободного участка тёмный, а не белый
+    out[holes] = ((1 - white) * grass + white * digit)[holes]
     rho = np.clip(((r - g) - 20) / 133., 0, 1)[..., None]   # красная доля пикселя каймы: убираем её, остальное оставляем
     exact = rgb + rho * (grass - RED_LIKE)
     k = np.clip((rho - 0.85) / 0.15, 0, 1)
     out[fringe] = ((1 - k) * exact + k * grass)[fringe]
+    if winter:
+        # тонкая светлая линия на границе с красным соседом (как у остальных границ участков)
+        edge = (cv2.dilate(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~comp & (rgb[..., 0] - rgb[..., 1] > 100)
+        out[edge] = 0.45 * out[edge] + 0.55 * np.array([236., 196., 190.])
     return out
 
 
@@ -251,9 +315,6 @@ def main():
     todo = []
 
     winter = is_winter(rgb)
-    if args.free and winter:
-        sys.exit('на зимней карте --free не поддерживается: верните участок из прежней версии картинки (git) '
-                 'или попросите новую у клиента')
 
     if args.free:
         out = rgb.copy()
